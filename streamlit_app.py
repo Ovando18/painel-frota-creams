@@ -1,42 +1,57 @@
-"""Painel de rastreamento da frota. Nenhum dado fica neste repositório: tudo vem do Supabase, após login."""
+"""Painel de rastreamento da frota. Nenhum dado nem senha fica neste repositório: os dados estão no Neon e as senhas nos Secrets."""
 import datetime as dt
+import hmac
 import html
 import re
+import time
 
 import folium
 import pandas as pd
+import psycopg
 import streamlit as st
 from folium.plugins import MarkerCluster
+from psycopg.rows import dict_row
 from streamlit_folium import st_folium
-from supabase import create_client
 
 st.set_page_config(page_title="Frota CREA-MS", page_icon="🚗", layout="wide")
 INICIO, FIM = dt.time(5, 0), dt.time(21, 0)  # horário permitido de uso
-# A chave "publishable" do Supabase é feita para ficar no aplicativo: quem protege os dados é o login + RLS.
-# Nunca coloque aqui a chave secret / service_role.
-SUPABASE_URL = "https://qpwjkqoiacfoipgoeoud.supabase.co"
-SUPABASE_KEY = "sb_publishable_4Xn320-1y-YUEWO53dC1eA_qVJIgF3G"
 
 
-def cliente():
-    # um cliente por sessão: nunca usar cache global, senão um usuário herda o login do outro
-    if "sb" not in st.session_state:
-        st.session_state.sb = create_client(SUPABASE_URL, SUPABASE_KEY)
-    return st.session_state.sb
+def segredo(nome):
+    try:
+        return str(st.secrets.get(nome, ""))
+    except Exception:  # nenhum arquivo/painel de Secrets configurado
+        return ""
+
+
+def sql(comando, params=()):
+    with psycopg.connect(segredo("DATABASE_URL"), row_factory=dict_row, connect_timeout=15) as con:
+        cur = con.execute(comando, params)
+        return cur.fetchall() if cur.description else []
+
+
+def confere(digitada, nome):
+    certa = segredo(nome)
+    return bool(certa) and hmac.compare_digest(digitada.encode(), certa.encode())
 
 
 def tela_login():
     st.title("Painel da Frota — CREA-MS")
+    if not segredo("SENHA") or not segredo("DATABASE_URL"):
+        st.error("Falta configurar SENHA e DATABASE_URL nos Secrets do Streamlit.")
+        return
     with st.form("login"):
-        email = st.text_input("E-mail").strip().lower()
         senha = st.text_input("Senha", type="password")
         if st.form_submit_button("Entrar"):
-            try:
-                cliente().auth.sign_in_with_password({"email": email, "password": senha})
-                st.session_state.email = email
+            if confere(senha, "SENHA_ADMIN"):
+                st.session_state.papel = "admin"
                 st.rerun()
-            except Exception:
-                st.error("Não foi possível entrar. Confira o e-mail e a senha.")
+            elif confere(senha, "SENHA"):
+                st.session_state.papel = "leitor"
+                st.rerun()
+            else:
+                time.sleep(2)  # atrasa tentativas em sequência
+                st.error("Senha incorreta.")
 
 
 def fora_do_horario(inicio, fim):
@@ -84,32 +99,26 @@ def csv(df):
     return df.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig")
 
 
-if "email" not in st.session_state:
+if "papel" not in st.session_state:
     tela_login()
     st.stop()
 
-sb = cliente()
 try:
-    acesso = sb.table("frota_acesso").select("papel").execute().data
-    veic = pd.DataFrame(sb.table("frota_veiculos").select("*").order("placa").execute().data)
-    alertas = sb.table("frota_alertas").select("*").order("inicio", desc=True).execute().data
+    veic = pd.DataFrame(sql("select * from frota_veiculos order by placa"))
+    alertas = sql("select placa, inicio, fim, km::float8 as km from frota_alertas order by inicio desc")
 except Exception:
-    st.session_state.clear()
-    st.warning("Sua sessão expirou. Entre novamente.")
-    tela_login()
+    st.error("Não consegui ler o banco. Confira o DATABASE_URL nos Secrets e recarregue a página.")
     st.stop()
 
 with st.sidebar:
-    st.caption(st.session_state.email)
     if st.button("Sair"):
-        sb.auth.sign_out()
         st.session_state.clear()
         st.rerun()
 
-if not acesso or veic.empty:
-    st.error("Seu login existe, mas ainda não foi autorizado a ver o painel. Fale com o administrador.")
+if veic.empty:
+    st.error("O banco está sem veículos cadastrados.")
     st.stop()
-admin = acesso[0]["papel"] == "admin"
+admin = st.session_state.papel == "admin"
 
 resp = dict(zip(veic.placa, veic.responsavel))
 veic["atualizado_em"] = pd.to_datetime(veic.atualizado_em)
@@ -142,7 +151,7 @@ with abas[1]:
             "mais o que for colado na Administração. Ignição ligada com o carro parado pode não aparecer.")
     linhas = []
     for a in alertas:
-        i, f = dt.datetime.fromisoformat(a["inicio"]), dt.datetime.fromisoformat(a["fim"])
+        i, f = a["inicio"], a["fim"]
         linhas.append({"Placa": a["placa"], "Responsável": resp.get(a["placa"], "-"), "Dia": f"{i:%d/%m/%Y}",
                        "Início": f"{i:%H:%M:%S}", "Fim": f"{f:%H:%M:%S}",
                        "Fora do horário": duracao(fora_do_horario(i, f)) if f > i else "ligado neste momento",
@@ -184,10 +193,10 @@ if admin:
             novos = [n for n in ler_colagem(texto) if n["placa"] in resp]
             for n in novos:
                 q = n["atualizado_em"]
-                sb.table("frota_veiculos").update({"ignicao": n["ignicao"], "atualizado_em": q.isoformat()}).eq("placa", n["placa"]).execute()
+                sql("update frota_veiculos set ignicao=%s, atualizado_em=%s where placa=%s", (n["ignicao"], q, n["placa"]))
                 if n["ignicao"] == "Ligado" and not (INICIO <= q.time() <= FIM):
-                    sb.table("frota_alertas").upsert({"placa": n["placa"], "inicio": q.isoformat(), "fim": q.isoformat()},
-                                                     on_conflict="placa,inicio", ignore_duplicates=True).execute()
+                    sql("insert into frota_alertas (placa, inicio, fim) values (%s, %s, %s) on conflict (placa, inicio) do nothing",
+                        (n["placa"], q, q))
             if novos:
                 st.success(f"{len(novos)} veículos atualizados.")
                 st.button("Recarregar painel")
@@ -198,6 +207,6 @@ if admin:
         if st.button("Salvar responsáveis"):
             mudou = edit[edit.responsavel.fillna("") != veic.responsavel.fillna("")]
             for r in mudou.itertuples():
-                sb.table("frota_veiculos").update({"responsavel": r.responsavel}).eq("placa", r.placa).execute()
+                sql("update frota_veiculos set responsavel=%s where placa=%s", (r.responsavel, r.placa))
             st.success(f"{len(mudou)} alteração(ões) salva(s).")
             st.button("Recarregar")

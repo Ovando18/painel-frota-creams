@@ -1,5 +1,5 @@
 streamlit
-supabase
+psycopg[binary]
 pandas
 folium
 streamlit-folium

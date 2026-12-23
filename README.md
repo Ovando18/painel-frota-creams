@@ -4,7 +4,7 @@ App Streamlit com login (Supabase). Este repositório **não contém dados**.
 
 ## Publicar
 1. share.streamlit.io > Create app > este repositório, branch `main`, arquivo `streamlit_app.py`.
-2. Em Secrets, preencha conforme `.streamlit/secrets.toml.example`.
+2. Não precisa de Secrets: o endereço e a chave publishable do Supabase estão no `streamlit_app.py`.
 
 ## Liberar uma pessoa
 1. Supabase > Authentication > Users > Add user (e-mail e senha).

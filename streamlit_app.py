@@ -12,12 +12,16 @@ from supabase import create_client
 
 st.set_page_config(page_title="Frota CREA-MS", page_icon="🚗", layout="wide")
 INICIO, FIM = dt.time(5, 0), dt.time(21, 0)  # horário permitido de uso
+# A chave "publishable" do Supabase é feita para ficar no aplicativo: quem protege os dados é o login + RLS.
+# Nunca coloque aqui a chave secret / service_role.
+SUPABASE_URL = "https://qpwjkqoiacfoipgoeoud.supabase.co"
+SUPABASE_KEY = "sb_publishable_4Xn320-1y-YUEWO53dC1eA_qVJIgF3G"
 
 
 def cliente():
     # um cliente por sessão: nunca usar cache global, senão um usuário herda o login do outro
     if "sb" not in st.session_state:
-        st.session_state.sb = create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
+        st.session_state.sb = create_client(SUPABASE_URL, SUPABASE_KEY)
     return st.session_state.sb
 
 

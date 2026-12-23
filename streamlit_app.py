@@ -95,6 +95,20 @@ def ler_colagem(texto):
     return saida
 
 
+# Cor do círculo de agrupamento pela ignição (o padrão do mapa colore pela quantidade, o que confundiria):
+# vermelho = todos desligados, verde = todos ligados, metade de cada = há os dois.
+COR_DO_GRUPO = """
+function(cluster) {
+  var m = cluster.getAllChildMarkers();
+  var on = m.filter(function(x) { return x.options.icon.options.markerColor === 'green'; }).length;
+  var cor = on === 0 ? '#d63e2a' : on === m.length ? '#3c9a2c' : 'linear-gradient(90deg,#3c9a2c 50%,#d63e2a 50%)';
+  return L.divIcon({className: '', iconSize: [36, 36], html: '<div style="width:32px;height:32px;line-height:32px;' +
+    'border-radius:50%;border:2px solid #fff;text-align:center;color:#fff;font-weight:700;background:' + cor + '">' +
+    m.length + '</div>'});
+}
+"""
+
+
 def csv(df):
     return df.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig")
 
@@ -127,9 +141,13 @@ veic["horas_sem"] = ((ref - veic.atualizado_em).dt.total_seconds() / 3600).round
 
 st.title("Painel da Frota — CREA-MS")
 st.caption(f"Dados até {ref:%d/%m/%Y %H:%M} (não é tempo real)")
-abas = st.tabs(["Veículos", f"Alertas de horário ({len(alertas)})", "Mapa"] + (["Administração"] if admin else []))
+# Seletor em vez de st.tabs: o mapa só pode ser desenhado quando está visível. Numa aba escondida ele
+# nasce com tamanho zero e o enquadramento vai para o zoom máximo, num ponto vazio.
+secoes = ["Veículos", "Alertas de horário", "Mapa"] + (["Administração"] if admin else [])
+secao = st.radio("Seção", secoes, horizontal=True, key="secao", label_visibility="collapsed",
+                 format_func=lambda x: f"{x} ({len(alertas)})" if x == "Alertas de horário" else x)
 
-with abas[0]:
+if secao == "Veículos":
     ligados = int((veic.ignicao == "Ligado").sum())
     c = st.columns(4)
     c[0].metric("Veículos", len(veic))
@@ -146,7 +164,7 @@ with abas[0]:
                  column_config={"Última atualização": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm")})
     st.download_button("Baixar CSV", csv(t), "frota.csv", "text/csv")
 
-with abas[1]:
+if secao == "Alertas de horário":
     st.info(f"Horário permitido: {INICIO:%H:%M} às {FIM:%H:%M}. Base: deslocamentos de 23/11 a 23/12/2026, "
             "mais o que for colado na Administração. Ignição ligada com o carro parado pode não aparecer.")
     linhas = []
@@ -167,11 +185,12 @@ with abas[1]:
         st.dataframe(ta, hide_index=True)
         st.download_button("Baixar alertas (CSV)", csv(ta), "alertas_horario.csv", "text/csv")
 
-with abas[2]:
-    st.caption("Verde: ligado · Vermelho: desligado · Número: vários carros no mesmo ponto (clique para separar).")
+if secao == "Mapa":
+    st.caption("Verde: ligado · Vermelho: desligado · Círculo com número: vários carros próximos (clique para separar); metade de cada cor indica ligados e desligados.")
     pontos = veic.dropna(subset=["lat", "lng"])
     mapa = folium.Map(tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}", attr="Mapa © Esri")
-    grupo = MarkerCluster(options={"maxClusterRadius": 30, "spiderfyDistanceMultiplier": 2}).add_to(mapa)
+    grupo = MarkerCluster(icon_create_function=COR_DO_GRUPO,
+                          options={"maxClusterRadius": 30, "spiderfyDistanceMultiplier": 2}).add_to(mapa)
     for v in pontos.itertuples():
         nome = html.escape(f"{v.placa} · {v.responsavel or '-'}")
         pos = pd.to_datetime(v.posicao_em)
@@ -184,29 +203,28 @@ with abas[2]:
         mapa.fit_bounds([[pontos.lat.min(), pontos.lng.min()], [pontos.lat.max(), pontos.lng.max()]], padding=(30, 30))
     st_folium(mapa, height=600, use_container_width=True, returned_objects=[])
 
-if admin:
-    with abas[3]:
-        st.subheader("Atualizar ignição e horário")
-        st.caption("Na tela Início do rastreador, role até o fim, Ctrl+A, Ctrl+C e cole aqui. A posição no mapa não muda.")
-        texto = st.text_area("Texto copiado", height=150)
-        if st.button("Atualizar dados"):
-            novos = [n for n in ler_colagem(texto) if n["placa"] in resp]
-            for n in novos:
-                q = n["atualizado_em"]
-                sql("update frota_veiculos set ignicao=%s, atualizado_em=%s where placa=%s", (n["ignicao"], q, n["placa"]))
-                if n["ignicao"] == "Ligado" and not (INICIO <= q.time() <= FIM):
-                    sql("insert into frota_alertas (placa, inicio, fim) values (%s, %s, %s) on conflict (placa, inicio) do nothing",
-                        (n["placa"], q, q))
-            if novos:
-                st.success(f"{len(novos)} veículos atualizados.")
-                st.button("Recarregar painel")
-            else:
-                st.warning("Não reconheci nenhum veículo. Nada foi alterado.")
-        st.subheader("Responsáveis")
-        edit = st.data_editor(veic[["placa", "responsavel"]], hide_index=True, disabled=["placa"], key="ed")
-        if st.button("Salvar responsáveis"):
-            mudou = edit[edit.responsavel.fillna("") != veic.responsavel.fillna("")]
-            for r in mudou.itertuples():
-                sql("update frota_veiculos set responsavel=%s where placa=%s", (r.responsavel, r.placa))
-            st.success(f"{len(mudou)} alteração(ões) salva(s).")
-            st.button("Recarregar")
+if secao == "Administração" and admin:
+    st.subheader("Atualizar ignição e horário")
+    st.caption("Na tela Início do rastreador, role até o fim, Ctrl+A, Ctrl+C e cole aqui. A posição no mapa não muda.")
+    texto = st.text_area("Texto copiado", height=150)
+    if st.button("Atualizar dados"):
+        novos = [n for n in ler_colagem(texto) if n["placa"] in resp]
+        for n in novos:
+            q = n["atualizado_em"]
+            sql("update frota_veiculos set ignicao=%s, atualizado_em=%s where placa=%s", (n["ignicao"], q, n["placa"]))
+            if n["ignicao"] == "Ligado" and not (INICIO <= q.time() <= FIM):
+                sql("insert into frota_alertas (placa, inicio, fim) values (%s, %s, %s) on conflict (placa, inicio) do nothing",
+                    (n["placa"], q, q))
+        if novos:
+            st.success(f"{len(novos)} veículos atualizados.")
+            st.button("Recarregar painel")
+        else:
+            st.warning("Não reconheci nenhum veículo. Nada foi alterado.")
+    st.subheader("Responsáveis")
+    edit = st.data_editor(veic[["placa", "responsavel"]], hide_index=True, disabled=["placa"], key="ed")
+    if st.button("Salvar responsáveis"):
+        mudou = edit[edit.responsavel.fillna("") != veic.responsavel.fillna("")]
+        for r in mudou.itertuples():
+            sql("update frota_veiculos set responsavel=%s where placa=%s", (r.responsavel, r.placa))
+        st.success(f"{len(mudou)} alteração(ões) salva(s).")
+        st.button("Recarregar")
